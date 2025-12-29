@@ -245,8 +245,8 @@ class TestHierarchicalEncoder:
         
         latents = encoder.forward(x)
         
-        assert len(latents) == 2  # input + 1 level
-        assert latents[0].shape == (2, 8, 64)
+        assert len(latents[0]) == 2  # input + 1 level
+        assert latents[0][0].shape == (2, 8, 64)
 
     def test_forward_multi_level(self):
         levels = [
@@ -275,7 +275,7 @@ class TestHierarchicalEncoder:
         
         latents = encoder.forward(x)
         
-        assert len(latents) == 3  # input + 2 levels
+        assert len(latents[0]) == 3  # input + 2 levels
 
 
 class TestHierarchicalDecoder:
@@ -316,7 +316,7 @@ class TestHierarchicalDecoder:
         
         out = decoder.forward(latents, chunk_sizes)
         
-        assert out.shape == (2, 8, 64)
+        assert out[0].shape == (2, 8, 64)
 
     def test_forward_multi_level(self):
         levels = [
@@ -348,8 +348,8 @@ class TestHierarchicalDecoder:
         
         out = decoder.forward(latents, chunk_sizes)
         
-        assert out.shape[0] == 2
-        assert out.shape[2] == 64
+        assert out[0].shape[0] == 2
+        assert out[0].shape[2] == 64
 
 
 class TestPHOTON:

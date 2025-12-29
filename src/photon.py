@@ -169,7 +169,11 @@ class ContextConverter(nn.Module):
 
 
 class HierarchicalEncoder(nn.Module):
-    """Bottom-up hierarchical encoder"""
+    """Bottom-up hierarchical encoder
+    
+    Returns both the final latents (X^{l}) and the pre-contextualized aggregated features (A^{l})
+    needed for computing L_context.
+    """
     def __init__(self, levels: List[dict]):
         super().__init__()
         self.levels = nn.ModuleList()
@@ -200,20 +204,23 @@ class HierarchicalEncoder(nn.Module):
             }))
 
     def forward(self, x):
-        latents = [x]
+        latents = [x]  # X^{l}
+        aggregated = []  # A^{l}
         
         for level in self.levels:
             # Chunk the previous level
-            x = level['chunker'](x)
+            a = level['chunker'](x)  # A^{l}
+            aggregated.append(a)
             
-            # Apply encoder blocks
+            # Apply encoder blocks to get contextualized representation
+            x = a
             for block in level['encoder']:
                 x, _ = block(x)
             
-            x = level['norm'](x)
+            x = level['norm'](x)  # X^{l}
             latents.append(x)
         
-        return latents
+        return latents, aggregated
 
 
 class HierarchicalDecoder(nn.Module):
@@ -254,6 +261,9 @@ class HierarchicalDecoder(nn.Module):
         # Start from the top level
         x = latents[-1]
         
+        # Store reconstructions for each level (for L_rec computation)
+        reconstructions = []
+        
         # Decode top-down
         for i, (level, chunk_size) in enumerate(zip(reversed(self.levels), reversed(chunk_sizes))):
             level_idx = len(self.levels) - 1 - i
@@ -293,8 +303,12 @@ class HierarchicalDecoder(nn.Module):
             
             x = torch.cat(outputs, dim=1)
             x = level['norm'](x)
+            reconstructions.append(x)
         
-        return x
+        # Reverse to match the level order (level 1, level 2, ..., level L)
+        reconstructions = list(reversed(reconstructions))
+        
+        return x, reconstructions
 
 
 class PHOTON(nn.Module):
@@ -317,6 +331,9 @@ class PHOTON(nn.Module):
         # Extract chunk sizes for decoder
         self.chunk_sizes = [level['chunk_size'] for level in encoder_levels]
         
+        # Store level dimensions for loss computation
+        self.level_dims = [embed_dim] + [level['dim'] for level in encoder_levels]
+        
         # Initialize weights
         self.apply(self._init_weights)
 
@@ -333,10 +350,10 @@ class PHOTON(nn.Module):
         x = self.token_embedding(input_ids)
         
         # Bottom-up encoding
-        latents = self.encoder(x)
+        latents, aggregated = self.encoder(x)
         
         # Top-down decoding
-        reconstructed = self.decoder(latents, self.chunk_sizes)
+        reconstructed, reconstructions = self.decoder(latents, self.chunk_sizes)
         
         # Compute logits
         logits = self.lm_head(reconstructed)
@@ -358,14 +375,20 @@ class PHOTON(nn.Module):
         alpha: float = 0.0,
         beta: float = 0.0
     ):
-        """Compute full PHOTON loss with auxiliary objectives"""
+        """Compute full PHOTON loss with auxiliary objectives
+        
+        Following the paper's definitions:
+        - L_token: standard next-token prediction
+        - L_rec: recursive reconstruction loss (Eq. in Section 2.2)
+        - L_context: next-context prediction loss (Eq. in Section 2.2)
+        """
         x = self.token_embedding(input_ids)
         
         # Encode
-        latents = self.encoder(x)
+        latents, aggregated = self.encoder(x)
         
         # Decode
-        reconstructed = self.decoder(latents, self.chunk_sizes)
+        reconstructed, reconstructions = self.decoder(latents, self.chunk_sizes)
         
         # Next-token loss
         logits = self.lm_head(reconstructed)
@@ -375,22 +398,44 @@ class PHOTON(nn.Module):
             ignore_index=-100
         )
         
-        # Recursive reconstruction loss (optional)
+        # Recursive reconstruction loss (L_rec)
+        # Paper: L_rec = (1 / Σ_l M_l C_l D_{l-1}) Σ_{l,g} D(X̂^{l-1}_{I^l_g}, X^{l-1}_{I^l_g})
         rec_loss = 0.0
         if alpha > 0:
-            for i in range(len(latents) - 1):
-                rec_loss += F.mse_loss(reconstructed, latents[0])
+            total_elements = 0
+            total_loss = 0.0
+            
+            for l in range(len(reconstructions)):
+                # reconstructions[l] corresponds to X̂^{l}
+                # latents[l] corresponds to X^{l}
+                # We compare decoder's reconstruction at level l with encoder's representation at level l
+                x_hat = reconstructions[l]  # [batch, seq_len, dim]
+                x_true = latents[l][:, :x_hat.size(1), :]  # Ensure matching dimensions
+                
+                # Compute MSE loss
+                diff = F.mse_loss(x_hat, x_true, reduction='sum')
+                total_loss += diff
+                total_elements += x_hat.numel()
+            
+            rec_loss = total_loss / total_elements if total_elements > 0 else 0.0
         
-        # Next-context loss (optional)
+        # Next-context loss (L_context)
+        # Paper: L_context = Σ^L_{l=1} (1/(M_l - 1)) Σ^{M_l}_{g=2} D(X^l_g, A^l_g)
+        # where X^l_g is the contextualized representation from F^l_θ(A^l_{1:g-1})
+        # and A^l_g is the aggregated but not yet contextualized representation
         context_loss = 0.0
         if beta > 0:
-            # Simplified version: predict next chunk representation
-            for i in range(1, len(latents)):
-                if latents[i].size(1) > 1:
-                    context_loss += F.mse_loss(
-                        latents[i][:, 1:],
-                        latents[i][:, :-1]
-                    )
+            for l in range(len(aggregated)):
+                a = aggregated[l]  # A^{l}: [batch, M_l, dim]
+                x = latents[l + 1]  # X^{l}: [batch, M_l, dim] (contextualized)
+                
+                M_l = a.size(1)
+                if M_l > 1:
+                    # We want to predict each A^l_g from the prefix X^l_{1:g-1}
+                    # In the forward pass, X^l is already computed from A^l using causal masking
+                    # So X^l_g should predict A^l_g (not A^l_{g+1})
+                    # Compare X^l[:, 1:] with A^l[:, 1:] (skip the first position since it has no causal prefix)
+                    context_loss += F.mse_loss(x[:, 1:], a[:, 1:])
         
         total_loss = token_loss + alpha * rec_loss + beta * context_loss
         
